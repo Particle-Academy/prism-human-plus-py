@@ -74,7 +74,8 @@ def decide(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def case_of(case_id: str) -> dict[str, Any]:
-    return next(entry for entry in CORPUS["cases"] if entry["id"] == case_id)
+    case: dict[str, Any] = next(entry for entry in CORPUS["cases"] if entry["id"] == case_id)
+    return case
 
 
 def test_is_the_whole_suite_not_a_subset_someone_trimmed_to_green() -> None:
