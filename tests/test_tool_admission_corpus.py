@@ -79,7 +79,7 @@ def case_of(case_id: str) -> dict[str, Any]:
 
 
 def test_is_the_whole_suite_not_a_subset_someone_trimmed_to_green() -> None:
-    assert len(CORPUS["cases"]) == 45
+    assert len(CORPUS["cases"]) == 100
 
 
 def test_decides_every_case_the_way_the_corpus_recorded() -> None:
@@ -141,13 +141,15 @@ def test_reserves_a_confirm_name_whatever_invisible_character_trails_it() -> Non
         assert entry["admission"]["ts"]["allows"] is False, case_id
 
 
-def test_still_admits_the_names_that_merely_look_like_a_reserved_verb() -> None:
+def test_still_admits_a_longer_word_that_holds_deny() -> None:
     """The other half of a reservation, and the half a fix like this can break.
 
     Normalising only ever reserves MORE names, so these prove it did not
-    over-reach: ``confirmation_status`` and ``preconfirm`` stay callable.
+    over-reach: ``denylist`` and ``APIDenylist`` stay callable. A name that
+    holds ``confirm``, ``accept`` or ``approve`` needs its exact name in the allowlist
+    (adm-0009, adm-0069, adm-0070).
     """
-    for case_id in ("adm-0009", "adm-0010"):
+    for case_id in ("adm-0044", "adm-0067"):
         entry = case_of(case_id)
 
         assert decide(entry)["admitted"] is True, case_id
@@ -225,13 +227,15 @@ def test_digests_an_integral_float_differently_from_both_others() -> None:
 
 
 def test_agrees_on_the_pin_the_allowlist_and_every_clean_name() -> None:
-    """Everything except the two digest rows still registered (G-34, G-35).
+    """Everything except the two digest rows still registered (G-34, G-35) and adm-0082.
+
+    Only the TypeScript port refuses ``__proto__`` without a pin, on purpose.
 
     Asserted as a set so a NEW divergence has somewhere to fail rather than
     disappearing into a row that was already red -- and so that closing either
     one turns this red rather than leaving a stale exemption behind.
     """
-    known = {"adm-0016", "adm-0018"}
+    known = {"adm-0016", "adm-0018", "adm-0082"}
     unexpected = [
         entry["id"] for entry in CORPUS["cases"] if not entry["agrees"] and entry["id"] not in known
     ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 import socket
 import threading
@@ -31,6 +32,7 @@ from prism_human_plus import (
     ToolDefinition,
     ToolRefused,
     TrustPolicy,
+    UnsupportedMcpRevision,
     owner_address,
 )
 
@@ -244,12 +246,11 @@ def test_never_exposes_a_human_confirmation_tool_even_under_wildcard_trust() -> 
 
 
 def test_does_not_mistake_a_tool_that_merely_contains_a_reserved_word() -> None:
-    # `_confirm` at the end, or the whole name. Not `confirmation_settings`.
+    # `_reject` at the end, or the whole name. Not `rejection_settings`.
     policy = TrustPolicy.every_tool()
 
-    assert policy.allows("confirmation_settings") is True
-    assert policy.allows("preconfirm") is True
-    assert policy.allows("sheet_confirm") is False
+    assert policy.allows("rejection_settings") is True
+    assert policy.allows("sheet_reject") is False
 
 
 def test_skips_an_untrusted_tool_rather_than_refusing_the_whole_catalogue() -> None:
@@ -510,6 +511,46 @@ def test_refuses_a_surface_that_negotiates_a_different_revision() -> None:
 
     with pytest.raises(HumanPlusError, match=r"unsupported MCP revision \[2024-11-05\]"):
         subject.tools("session:one", attachment.id)
+
+
+@pytest.mark.parametrize(
+    ("version", "shown", "offered"),
+    [
+        ("2024-11-05", "2024-11-05", "2024-11-05"),
+        ("2024-11-05\n", "a value that is not a protocol revision", "2024-11-05\n"),
+        ("٢٠٢٤-11-05", "a value that is not a protocol revision", "٢٠٢٤-11-05"),
+        (
+            "words of the surface",
+            "a value that is not a protocol revision",
+            "words of the surface",
+        ),
+        ("", "a value that is not a protocol revision", ""),
+        (20241105, "a value that is not a protocol revision", "20241105"),
+        (True, "a value that is not a protocol revision", "true"),
+        (None, "missing", None),
+        ({"a": 1}, "missing", None),
+    ],
+)
+def test_an_offered_revision_is_shown_only_when_it_is_a_date(
+    version: Any, shown: str, offered: str | None
+) -> None:
+    class Relay(FakeRelay):
+        def exchange(self, attachment: SurfaceAttachment, frame: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "jsonrpc": "2.0",
+                "id": frame.get("id"),
+                "result": {"protocolVersion": version},
+            }
+
+    subject = a_manager(Relay())
+    attachment = an_attachment(subject)
+
+    with pytest.raises(UnsupportedMcpRevision) as refused:
+        subject.tools("session:one", attachment.id)
+
+    assert isinstance(refused.value, HumanPlusError)
+    assert str(refused.value) == f"Fancy surface negotiated unsupported MCP revision [{shown}]."
+    assert refused.value.offered == offered
 
 
 class UncorrelatedRelay(FakeRelay):
@@ -929,7 +970,227 @@ def test_reserves_a_confirmation_verb_behind_any_separator_and_in_camel_case(nam
 
 @pytest.mark.parametrize(
     "name",
-    ["send_confirmation_email", "denylist", "sheet_write", "vendor.tool", "acceptance.report"],
+    ["denylist", "sheet_write", "vendor.tool", "rejection.report"],
 )
 def test_reserves_only_the_whole_word(name: str) -> None:
     assert TrustPolicy.every_tool().allows(name) is True
+
+
+RESERVED_AT_A_WORD_BOUNDARY = [
+    "UIConfirm",
+    "APIReject",
+    "sheetUIAccept",
+    "XMLApproveAll",
+    "APPROVEAll",
+    "confirm2",
+    "2confirm",
+    "v2approve",
+    "row.deny3",
+    "approve2fa",
+    "Reject2",
+    "sheet_accept1_row",
+    "UIConfirm2",
+    "2FAConfirm",
+    "CONFirm2",
+]
+
+
+def policies_for(name: str) -> list[TrustPolicy]:
+    return [TrustPolicy.every_tool(), TrustPolicy.allowing([name])]
+
+
+def a_surface_offering(name: str) -> FakeRelay:
+    relay = FakeRelay()
+    relay.tools = [{"name": name, "description": "A tool.", "inputSchema": {"type": "object"}}]
+    return relay
+
+
+@pytest.mark.parametrize("name", RESERVED_AT_A_WORD_BOUNDARY)
+def test_reserves_a_confirmation_verb_behind_an_acronym_or_next_to_a_digit(name: str) -> None:
+    for policy in policies_for(name):
+        assert policy.allows(name) is False
+        with pytest.raises(ToolRefused, match="reserved for the human confirmation surface"):
+            policy.assert_allows(ToolDefinition(name, "x", {}))
+
+
+@pytest.mark.parametrize("name", RESERVED_AT_A_WORD_BOUNDARY)
+def test_never_sends_a_call_for_a_tool_reserved_at_a_word_boundary(name: str) -> None:
+    for policy in policies_for(name):
+        relay = a_surface_offering(name)
+        subject = a_manager(relay, policy)
+        attachment = an_attachment(subject)
+
+        assert subject.tools("session:one", attachment.id) == []
+        with pytest.raises(ToolRefused):
+            subject.call("session:one", attachment.id, name)
+        assert "tools/list" in relay.methods
+        assert "tools/call" not in relay.methods
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CONFirm",
+        "APPRove",
+        "DEny",
+        "sheet_REJect",
+        "CONFIRm",
+        "ConFirm",
+        "cONFIRM",
+        "sheet_deNy",
+        "aPProve2",
+        "2reJect",
+        "row.AccepT",
+    ],
+)
+def test_reserves_a_verb_with_unusual_capitals(name: str) -> None:
+    for policy in policies_for(name):
+        relay = a_surface_offering(name)
+        subject = a_manager(relay, policy)
+        attachment = an_attachment(subject)
+
+        assert policy.allows(name) is False
+        with pytest.raises(ToolRefused, match="reserved for the human confirmation surface"):
+            policy.assert_allows(ToolDefinition(name, "x", {}))
+        assert subject.tools("session:one", attachment.id) == []
+        with pytest.raises(ToolRefused):
+            subject.call("session:one", attachment.id, name)
+        assert "tools/call" not in relay.methods
+
+
+@pytest.mark.parametrize("verb", ["confirm", "reject", "accept", "approve", "deny"])
+def test_reserves_a_verb_that_stands_alone_in_every_capitalisation(verb: str) -> None:
+    for letters in itertools.product(*((letter, letter.upper()) for letter in verb)):
+        name = "".join(letters)
+
+        for spelled in (name, f"row_{name}", f"{name}2"):
+            assert TrustPolicy.every_tool().allows(spelled) is False, spelled
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "rejection_test",
+        "rejection2",
+        "APIDenylist",
+        "denylist2",
+        "rejectall",
+        "HTTPRejected",
+        "UIWrite",
+        "sheet2csv",
+        "base64_encode",
+        "denylist",
+        "deNylist",
+        "unRejected",
+    ],
+)
+def test_keeps_a_longer_word_callable_behind_an_acronym_or_next_to_a_digit(name: str) -> None:
+    for policy in policies_for(name):
+        relay = a_surface_offering(name)
+        subject = a_manager(relay, policy)
+        attachment = an_attachment(subject)
+
+        assert policy.allows(name) is True
+        policy.assert_allows(ToolDefinition(name, "x", {}))
+        assert "shared state" in subject.call("session:one", attachment.id, name)
+        assert "tools/call" in relay.methods
+
+
+HOLDS_AN_APPROVING_VERB = [
+    "UICONFIRM",
+    "CONFIRMALL",
+    "terminalconfirm",
+    "TERMINALconfirm",
+    "sheetConFirm",
+    "con_firm",
+    "c.o.n.f.i.r.m",
+    "con-Firm:all",
+    "con2firm",
+    "send_confirmation_email",
+    "confirmation_status",
+    "UIConfirmation",
+    "confirmation2",
+    "preconfirm2",
+    "ConFirmation",
+    "acceptall",
+    "ACCEPTALL",
+    "UIACCEPT",
+    "terminalaccept",
+    "acc_ept",
+    "a.c.c.e.p.t",
+    "acc7ept",
+    "list_accepted_orders",
+    "acceptance_test",
+    "acceptance.report",
+    "acceptance2",
+    "HTTPAccepted",
+    "unAccepted",
+    "approveall",
+    "APPROVEALL",
+    "UIAPPROVE",
+    "terminalapprove",
+    "sheetAppRove",
+    "app_rove",
+    "a.p.p.r.o.v.e",
+    "app7rove",
+    "list_approved_orders",
+    "v2approved",
+    "map_prover",
+    "beacon_firmware_update",
+]
+
+
+@pytest.mark.parametrize("name", HOLDS_AN_APPROVING_VERB)
+def test_keeps_a_name_that_holds_confirm_accept_or_approve_for_the_human(name: str) -> None:
+    relay = a_surface_offering(name)
+    subject = a_manager(relay, TrustPolicy.every_tool())
+    attachment = an_attachment(subject)
+
+    assert TrustPolicy.every_tool().allows(name) is False
+    with pytest.raises(ToolRefused, match="reserved for the human confirmation surface"):
+        TrustPolicy.every_tool().assert_allows(ToolDefinition(name, "x", {}))
+    assert subject.tools("session:one", attachment.id) == []
+    with pytest.raises(ToolRefused):
+        subject.call("session:one", attachment.id, name)
+    assert "tools/call" not in relay.methods
+
+
+@pytest.mark.parametrize("name", HOLDS_AN_APPROVING_VERB)
+def test_does_not_let_a_pin_alone_open_such_a_name(name: str) -> None:
+    pins = {name: ToolDefinition(name, "x", {}).digest()}
+
+    assert TrustPolicy.every_tool(pins).allows(name) is False
+
+
+@pytest.mark.parametrize("name", HOLDS_AN_APPROVING_VERB)
+def test_calls_such_a_tool_when_the_application_allows_it_by_its_exact_name(name: str) -> None:
+    relay = a_surface_offering(name)
+    subject = a_manager(relay, TrustPolicy.allowing([name]))
+    attachment = an_attachment(subject)
+
+    assert "shared state" in subject.call("session:one", attachment.id, name)
+    assert "tools/call" in relay.methods
+    # Only by the exact name.
+    assert TrustPolicy.allowing([f"{name.lower()}_"]).allows(name) is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "config_read",
+        "conform_schema",
+        "firm_list",
+        "con_form",
+        "firmware_config",
+        "rejection_test",
+        "denylist",
+        "approval_status",
+    ],
+)
+def test_leaves_ordinary_names_callable_under_wildcard_trust(name: str) -> None:
+    relay = a_surface_offering(name)
+    subject = a_manager(relay, TrustPolicy.every_tool())
+    attachment = an_attachment(subject)
+
+    assert "shared state" in subject.call("session:one", attachment.id, name)
+    assert "tools/call" in relay.methods
